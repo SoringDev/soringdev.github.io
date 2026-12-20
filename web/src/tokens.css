@@ -33,6 +33,7 @@
   --ink-muted-85: rgba(255, 255, 255, 0.85);
   --ink-muted-90: rgba(255, 255, 255, 0.9);
   --buffer-fill: rgba(255, 255, 255, 0.36);
+  --spinner-track: rgba(255, 255, 255, 0.22);
   --shadow-strong: rgba(0, 0, 0, 0.72);
   --shadow-soft: rgba(0, 0, 0, 0.55);
 

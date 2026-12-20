@@ -1298,26 +1298,19 @@
   background: var(--outline-glass-hover);
 }
 
-.player-buffer-state {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--gutter-sm);
-  padding: 12px 20px;
-  border-radius: var(--radius-full);
-  background: var(--surface-glass);
-  border: 1px solid var(--dark-outline-variant);
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--dark-on-surface);
-}
-
 .player-spinner {
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
   border-radius: var(--radius-full);
-  border: 2.5px solid var(--dark-outline-variant);
+  border: 2.5px solid var(--spinner-track);
   border-top-color: var(--brand-red);
   animation: samflix-spin 0.8s linear infinite;
+}
+
+.player-spinner--lg {
+  width: 44px;
+  height: 44px;
+  border-width: 3px;
 }
 
 @keyframes samflix-spin {
@@ -1567,6 +1560,12 @@
 .popover-item.is-active {
   background: var(--dark-surface-high);
   color: var(--dark-on-surface);
+}
+
+.popover-note {
+  font-size: 12px;
+  color: var(--dark-on-surface-variant);
+  padding: 4px 0;
 }
 
 .volume-track {

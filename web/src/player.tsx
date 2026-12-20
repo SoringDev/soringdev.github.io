@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack } from "solid-js";
 import { bytes, streamUrl, type Settings, type Stream } from "./api";
 import type { UnifiedEpisode } from "./catalog";
 import {
@@ -51,16 +51,20 @@ const formatTime = (seconds: number) => {
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 };
 
+type NativeTrack = { enabled?: boolean; mode?: TextTrackMode; language?: string; label?: string };
+
 export function Player(props: Props) {
   let rootEl!: HTMLDivElement;
   let video!: HTMLVideoElement;
   let trackEl!: HTMLDivElement;
   let volTrackEl!: HTMLDivElement;
-  let centerBtn!: HTMLButtonElement;
+  let barPlayBtn!: HTMLButtonElement;
   let hideTimer: number | undefined;
   let retries = 0;
   let pendingResume: number | null = null;
+  let loadedSource = "";
   let isScrubbing = false;
+  let isVolDragging = false;
 
   const [playing, setPlaying] = createSignal(false);
   const [buffering, setBuffering] = createSignal(true);
@@ -74,8 +78,10 @@ export function Player(props: Props) {
   const [controlsVisible, setControlsVisible] = createSignal(true);
   const [openPopover, setOpenPopover] = createSignal<PopoverId>(null);
   const [errorMsg, setErrorMsg] = createSignal("");
-  const [audioChoice, setAudioChoice] = createSignal("Português (BR)");
-  const [subChoice, setSubChoice] = createSignal("Desativadas");
+  const [audioTracksList, setAudioTracksList] = createSignal<string[]>([]);
+  const [subTracksList, setSubTracksList] = createSignal<string[]>([]);
+  const [audioIndex, setAudioIndex] = createSignal(0);
+  const [subIndex, setSubIndex] = createSignal(-1);
 
   const nextEpisode = createMemo(() => {
     const eps = props.episodes || [];
@@ -85,6 +91,14 @@ export function Player(props: Props) {
     return eps[idx + 1];
   });
 
+  const maxDuration = () => {
+    if (video && Number.isFinite(video.duration) && video.duration > 0) return video.duration;
+    if (video && video.seekable && video.seekable.length > 0) {
+      return video.seekable.end(video.seekable.length - 1);
+    }
+    return duration();
+  };
+
   const progressRatio = createMemo(() => {
     const d = duration();
     if (!d || !Number.isFinite(d)) return 0;
@@ -92,13 +106,13 @@ export function Player(props: Props) {
   });
 
   const showChrome = createMemo(
-    () => controlsVisible() || !playing() || buffering() || Boolean(errorMsg()) || openPopover() !== null,
+    () => controlsVisible() || !playing() || Boolean(errorMsg()) || openPopover() !== null,
   );
 
   const scheduleHide = () => {
     window.clearTimeout(hideTimer);
     setControlsVisible(true);
-    if (playing() && !buffering() && openPopover() === null && !errorMsg()) {
+    if (playing() && openPopover() === null && !errorMsg()) {
       hideTimer = window.setTimeout(() => setControlsVisible(false), 3200);
     }
   };
@@ -117,7 +131,12 @@ export function Player(props: Props) {
   };
 
   const updateBuffer = () => {
-    if (!video || !video.buffered.length || !video.duration) {
+    if (!video || !video.buffered.length) {
+      setBuffered(0);
+      return;
+    }
+    const d = maxDuration();
+    if (!d) {
       setBuffered(0);
       return;
     }
@@ -129,7 +148,40 @@ export function Player(props: Props) {
       }
     }
     if (end === 0) end = video.buffered.end(video.buffered.length - 1);
-    setBuffered(Math.max(0, Math.min(1, end / video.duration)));
+    setBuffered(Math.max(0, Math.min(1, end / d)));
+  };
+
+  const syncTracks = () => {
+    if (!video) return;
+    const aTracks = (video as HTMLVideoElement & { audioTracks?: ArrayLike<NativeTrack> }).audioTracks;
+    if (aTracks && aTracks.length > 0) {
+      const names: string[] = [];
+      let active = 0;
+      for (let i = 0; i < aTracks.length; i += 1) {
+        const t = aTracks[i];
+        names.push(t.label || t.language || `Faixa ${i + 1}`);
+        if (t.enabled) active = i;
+      }
+      setAudioTracksList(names);
+      setAudioIndex(active);
+    } else {
+      setAudioTracksList([]);
+    }
+
+    const tTracks = video.textTracks;
+    if (tTracks && tTracks.length > 0) {
+      const names: string[] = [];
+      let active = -1;
+      for (let i = 0; i < tTracks.length; i += 1) {
+        const t = tTracks[i];
+        names.push(t.label || t.language || `Legenda ${i + 1}`);
+        if (t.mode === "showing") active = i;
+      }
+      setSubTracksList(names);
+      setSubIndex(active);
+    } else {
+      setSubTracksList([]);
+    }
   };
 
   const togglePlay = () => {
@@ -146,22 +198,33 @@ export function Player(props: Props) {
     }
   };
 
-  const seekBy = (delta: number) => {
-    if (!video || !Number.isFinite(video.duration)) return;
-    const next = Math.max(0, Math.min(video.duration, video.currentTime + delta));
-    video.currentTime = next;
-    setCurrent(next);
+  const seekTo = (targetSec: number) => {
+    if (!video) return;
+    const d = maxDuration();
+    if (!d || !Number.isFinite(d)) return;
+    const clamped = Math.max(0, Math.min(d, targetSec));
+    setCurrent(clamped);
+    if (video.readyState >= 1) {
+      video.currentTime = clamped;
+    } else {
+      pendingResume = clamped;
+    }
     scheduleHide();
   };
 
+  const seekBy = (delta: number) => {
+    if (!video) return;
+    const base = Number.isFinite(video.currentTime) && video.currentTime >= 0 ? video.currentTime : current();
+    seekTo(base + delta);
+  };
+
   const seekToClientX = (clientX: number) => {
-    if (!trackEl || !video || !video.duration) return;
+    if (!trackEl || !video) return;
+    const d = maxDuration();
+    if (!d) return;
     const rect = trackEl.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const next = ratio * video.duration;
-    video.currentTime = next;
-    setCurrent(next);
-    scheduleHide();
+    seekTo(ratio * d);
   };
 
   const setVolToClientY = (clientY: number) => {
@@ -189,45 +252,41 @@ export function Player(props: Props) {
   const applySpeed = (rate: number) => {
     if (!video) return;
     video.playbackRate = rate;
+    video.defaultPlaybackRate = rate;
     setSpeed(rate);
     setOpenPopover(null);
     scheduleHide();
   };
 
-  const applyAudioTrack = (label: string) => {
-    setAudioChoice(label);
-    const nativeTracks = (video as HTMLVideoElement & { audioTracks?: { length: number; [i: number]: { enabled: boolean; language?: string; label?: string } } }).audioTracks;
-    if (nativeTracks && nativeTracks.length > 0) {
-      const want = label.toLowerCase().includes("port") ? "pt" : label.toLowerCase().includes("esp") ? "es" : "en";
-      for (let i = 0; i < nativeTracks.length; i += 1) {
-        const track = nativeTracks[i];
-        track.enabled = (track.language || track.label || "").toLowerCase().startsWith(want);
+  const selectAudio = (idx: number) => {
+    const aTracks = (video as HTMLVideoElement & { audioTracks?: ArrayLike<NativeTrack> }).audioTracks;
+    if (aTracks) {
+      for (let i = 0; i < aTracks.length; i += 1) {
+        aTracks[i].enabled = i === idx;
       }
     }
+    setAudioIndex(idx);
+    setOpenPopover(null);
   };
 
-  const applySubtitle = (label: string) => {
-    setSubChoice(label);
-    const tracks = video?.textTracks;
-    if (tracks && tracks.length > 0) {
-      for (let i = 0; i < tracks.length; i += 1) {
-        const tr = tracks[i];
-        if (label === "Desativadas") tr.mode = "disabled";
-        else {
-          const want = label.toLowerCase().includes("port") ? "pt" : "en";
-          tr.mode = (tr.language || tr.label || "").toLowerCase().startsWith(want) ? "showing" : "disabled";
-        }
+  const selectSubtitle = (idx: number) => {
+    const tTracks = video?.textTracks;
+    if (tTracks) {
+      for (let i = 0; i < tTracks.length; i += 1) {
+        tTracks[i].mode = i === idx ? "showing" : "disabled";
       }
     }
+    setSubIndex(idx);
     setOpenPopover(null);
-    scheduleHide();
   };
 
   const toggleFullscreen = () => {
-    if (!document.fullscreenElement) {
-      rootEl?.requestFullscreen?.().catch(() => undefined);
+    const doc = document as Document & { webkitFullscreenElement?: Element; webkitExitFullscreen?: () => Promise<void> };
+    const el = rootEl as HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> };
+    if (!document.fullscreenElement && !doc.webkitFullscreenElement) {
+      (el?.requestFullscreen || el?.webkitRequestFullscreen)?.call(el)?.catch?.(() => undefined);
     } else {
-      document.exitFullscreen?.().catch(() => undefined);
+      (document.exitFullscreen || doc.webkitExitFullscreen)?.call(document)?.catch?.(() => undefined);
     }
     scheduleHide();
   };
@@ -236,7 +295,8 @@ export function Player(props: Props) {
     if (!video) return;
     if (manual) retries = 0;
     retries += 1;
-    pendingResume = video.currentTime > 0 ? video.currentTime : pendingResume;
+    const cur = video.currentTime > 1 ? video.currentTime : current();
+    if (cur > 1) pendingResume = cur;
     setErrorMsg("");
     setBuffering(true);
     video.src = streamUrl(props.settings, props.stream);
@@ -249,38 +309,57 @@ export function Player(props: Props) {
     scheduleHide();
   };
 
-  // Load/swap stream cleanly
-  createEffect(() => {
-    const stream = props.stream;
-    const source = streamUrl(props.settings, stream);
-    retries = 0;
-    setErrorMsg("");
-    setBuffering(true);
-    setCurrent(0);
-    setDuration(0);
-    setBuffered(0);
-    try {
-      const saved = Number(localStorage.getItem(resumeKey(stream)) || "0");
-      pendingResume = Number.isFinite(saved) && saved > 5 ? saved : null;
-    } catch {
-      pendingResume = null;
-    }
-    if (!video) return;
-    video.src = source;
-    video.playbackRate = speed();
-    video.volume = volume();
-    video.muted = muted();
-    video.load();
-    video.play().catch(() => {
-      setBuffering(false);
-      setPlaying(false);
-    });
-  });
+  // ONLY reload video when the actual stream source URL changes!
+  createEffect(
+    on(
+      () => streamUrl(props.settings, props.stream),
+      (source) => {
+        if (!video || source === loadedSource) return;
+        const isQualitySwitch = loadedSource !== "" && current() > 2;
+        const preserveTime = isQualitySwitch ? current() : null;
+        loadedSource = source;
+        retries = 0;
+        setErrorMsg("");
+        setBuffering(true);
+
+        if (preserveTime !== null) {
+          pendingResume = preserveTime;
+        } else {
+          setCurrent(0);
+          setDuration(0);
+          setBuffered(0);
+          try {
+            const saved = Number(localStorage.getItem(resumeKey(props.stream)) || "0");
+            pendingResume = Number.isFinite(saved) && saved > 5 ? saved : null;
+          } catch {
+            pendingResume = null;
+          }
+        }
+
+        video.src = source;
+        untrack(() => {
+          video.playbackRate = speed();
+          video.defaultPlaybackRate = speed();
+          video.volume = volume();
+          video.muted = muted();
+        });
+        video.load();
+        video.play().catch(() => {
+          setBuffering(false);
+          setPlaying(false);
+        });
+      },
+    ),
+  );
 
   onMount(() => {
-    centerBtn?.focus();
-    const onFsChange = () => setFullscreen(Boolean(document.fullscreenElement));
+    barPlayBtn?.focus();
+    const onFsChange = () => {
+      const doc = document as Document & { webkitFullscreenElement?: Element };
+      setFullscreen(Boolean(document.fullscreenElement || doc.webkitFullscreenElement));
+    };
     document.addEventListener("fullscreenchange", onFsChange);
+    document.addEventListener("webkitfullscreenchange", onFsChange);
 
     const onKeyDown = (e: KeyboardEvent) => {
       scheduleHide();
@@ -312,8 +391,17 @@ export function Player(props: Props) {
         togglePlay();
         return;
       }
+      if (e.key === "j" || e.key === "J") {
+        e.preventDefault();
+        seekBy(-10);
+        return;
+      }
+      if (e.key === "l" || e.key === "L") {
+        e.preventDefault();
+        seekBy(10);
+        return;
+      }
 
-      // If focused on scrubber, ArrowLeft/ArrowRight seek ±10s directly
       if (document.activeElement === trackEl && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
         e.preventDefault();
         e.stopPropagation();
@@ -329,9 +417,11 @@ export function Player(props: Props) {
 
     const onPointerUp = () => {
       isScrubbing = false;
+      isVolDragging = false;
     };
     const onPointerMove = (e: PointerEvent) => {
       if (isScrubbing) seekToClientX(e.clientX);
+      if (isVolDragging) setVolToClientY(e.clientY);
     };
 
     window.addEventListener("keydown", onKeyDown, true);
@@ -341,6 +431,7 @@ export function Player(props: Props) {
     onCleanup(() => {
       window.clearTimeout(hideTimer);
       document.removeEventListener("fullscreenchange", onFsChange);
+      document.removeEventListener("webkitfullscreenchange", onFsChange);
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("pointerup", onPointerUp);
       window.removeEventListener("pointermove", onPointerMove);
@@ -392,6 +483,7 @@ export function Player(props: Props) {
           updateBuffer();
         }}
         onCanPlay={() => setBuffering(false)}
+        onPlay={() => setPlaying(true)}
         onPlaying={() => {
           setPlaying(true);
           setBuffering(false);
@@ -410,13 +502,18 @@ export function Player(props: Props) {
           if (next && props.onSelectEpisode) props.onSelectEpisode(next);
         }}
         onTimeUpdate={() => {
-          setCurrent(video.currentTime);
-          updateBuffer();
+          if (!isScrubbing && video) {
+            setCurrent(video.currentTime);
+            updateBuffer();
+          }
         }}
         onProgress={updateBuffer}
+        onDurationChange={() => setDuration(maxDuration())}
         onLoadedMetadata={() => {
-          setDuration(video.duration || 0);
-          if (pendingResume && video.duration && pendingResume < video.duration - 10) {
+          const d = maxDuration();
+          setDuration(d);
+          syncTracks();
+          if (pendingResume !== null && d && pendingResume < d - 5) {
             video.currentTime = pendingResume;
             setCurrent(pendingResume);
           }
@@ -468,7 +565,7 @@ export function Player(props: Props) {
         </div>
       </header>
 
-      {/* Center Stage: Buffering / Error / Play-Pause */}
+      {/* Center Stage: Minimal Spinner (no box/text) or Error or Play/Pause */}
       <div class="cinema-player__center">
         <Show when={errorMsg()}>
           <div class="player-error" role="alert">
@@ -485,15 +582,11 @@ export function Player(props: Props) {
         </Show>
 
         <Show when={!errorMsg() && buffering()}>
-          <div class="player-buffer-state" role="status" aria-live="polite">
-            <span class="player-spinner" aria-hidden="true" />
-            <span>Bufferizando...</span>
-          </div>
+          <span class="player-spinner player-spinner--lg" role="status" aria-label="Carregando vídeo" />
         </Show>
 
         <Show when={!errorMsg() && !buffering()}>
           <button
-            ref={centerBtn}
             type="button"
             class="center-play nav-item focusable"
             classList={{ "is-hidden": !showChrome() }}
@@ -522,6 +615,7 @@ export function Player(props: Props) {
             aria-valuemax={100}
             aria-valuenow={Math.round(progressRatio() * 100)}
             onPointerDown={(e) => {
+              e.stopPropagation();
               isScrubbing = true;
               seekToClientX(e.clientX);
             }}
@@ -550,6 +644,7 @@ export function Player(props: Props) {
           {/* Left */}
           <div class="player-controls-group">
             <button
+              ref={barPlayBtn}
               type="button"
               class="player-ctrl player-ctrl--primary nav-item focusable"
               aria-label={playing() ? "Pausar" : "Reproduzir"}
@@ -596,7 +691,11 @@ export function Player(props: Props) {
                   <div
                     ref={volTrackEl}
                     class="volume-track"
-                    onPointerDown={(e) => setVolToClientY(e.clientY)}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      isVolDragging = true;
+                      setVolToClientY(e.clientY);
+                    }}
                   >
                     <div
                       class="volume-track__fill"
@@ -751,7 +850,10 @@ export function Player(props: Props) {
                 class="player-ctrl nav-item focusable"
                 aria-label="Áudio e legendas"
                 aria-expanded={openPopover() === "subtitles"}
-                onClick={() => togglePopover("subtitles")}
+                onClick={() => {
+                  syncTracks();
+                  togglePopover("subtitles");
+                }}
               >
                 <SubtitlesIcon size={22} />
               </button>
@@ -760,33 +862,51 @@ export function Player(props: Props) {
                 <div class="player-popover player-popover--two-col" role="dialog" aria-label="Áudio e legendas">
                   <div class="player-popover__col">
                     <span class="player-popover__title">Áudio</span>
-                    <For each={["Português (BR)", "English [Original]", "Español"]}>
-                      {(opt) => (
-                        <button
-                          type="button"
-                          class="popover-item nav-item focusable"
-                          classList={{ "is-active": audioChoice() === opt }}
-                          onClick={() => applyAudioTrack(opt)}
-                        >
-                          <span>{opt}</span>
-                        </button>
-                      )}
-                    </For>
+                    <Show
+                      when={audioTracksList().length > 0}
+                      fallback={<span class="popover-note">Faixa original do arquivo</span>}
+                    >
+                      <For each={audioTracksList()}>
+                        {(name, idx) => (
+                          <button
+                            type="button"
+                            class="popover-item nav-item focusable"
+                            classList={{ "is-active": audioIndex() === idx() }}
+                            onClick={() => selectAudio(idx())}
+                          >
+                            <span>{name}</span>
+                          </button>
+                        )}
+                      </For>
+                    </Show>
                   </div>
                   <div class="player-popover__col">
                     <span class="player-popover__title">Legendas</span>
-                    <For each={["Português (BR)", "English (CC)", "Desativadas"]}>
-                      {(opt) => (
-                        <button
-                          type="button"
-                          class="popover-item nav-item focusable"
-                          classList={{ "is-active": subChoice() === opt }}
-                          onClick={() => applySubtitle(opt)}
-                        >
-                          <span>{opt}</span>
-                        </button>
-                      )}
-                    </For>
+                    <Show
+                      when={subTracksList().length > 0}
+                      fallback={<span class="popover-note">Nenhuma legenda embutida</span>}
+                    >
+                      <For each={subTracksList()}>
+                        {(name, idx) => (
+                          <button
+                            type="button"
+                            class="popover-item nav-item focusable"
+                            classList={{ "is-active": subIndex() === idx() }}
+                            onClick={() => selectSubtitle(idx())}
+                          >
+                            <span>{name}</span>
+                          </button>
+                        )}
+                      </For>
+                      <button
+                        type="button"
+                        class="popover-item nav-item focusable"
+                        classList={{ "is-active": subIndex() === -1 }}
+                        onClick={() => selectSubtitle(-1)}
+                      >
+                        <span>Desativadas</span>
+                      </button>
+                    </Show>
                   </div>
                 </div>
               </Show>
