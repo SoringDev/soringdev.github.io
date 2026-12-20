@@ -826,11 +826,14 @@ export async function loadHomeCatalog(
 
   const myList: UnifiedTitle[] = savedList.map((entry) => hydrateLocalEntry(entry));
 
-  // Pick featured title: prefer first trending item with backdrop
+  // Pick featured title: prefer first trending item with backdrop, fallback to first item
   const heroCandidate =
     trending.find((t) => t.backdropUrl) ||
     sciFiMovies.find((t) => t.backdropUrl) ||
     continueWatching.find((t) => t.backdropUrl) ||
+    trending[0] ||
+    sciFiMovies[0] ||
+    continueWatching[0] ||
     null;
 
   let featured: UnifiedTitle | null = heroCandidate;

@@ -18,6 +18,23 @@
   --dark-outline: #545454;
   --dark-outline-variant: #333333;
   --dark-error: #eb3942;
+  --cinema-black: #000000;
+  --scrim-soft: rgba(20, 20, 20, 0.12);
+  --scrim-mid: rgba(20, 20, 20, 0.45);
+  --scrim-strong: rgba(20, 20, 20, 0.78);
+  --scrim-heavy: rgba(20, 20, 20, 0.92);
+  --scrim-modal: rgba(0, 0, 0, 0.8);
+  --scrim-player: rgba(10, 10, 10, 0.98);
+  --outline-glass: rgba(84, 84, 84, 0.65);
+  --outline-glass-hover: rgba(84, 84, 84, 0.88);
+  --surface-glass: rgba(24, 24, 24, 0.9);
+  --surface-high-glass: rgba(38, 38, 38, 0.78);
+  --ink-muted-72: rgba(255, 255, 255, 0.72);
+  --ink-muted-85: rgba(255, 255, 255, 0.85);
+  --ink-muted-90: rgba(255, 255, 255, 0.9);
+  --buffer-fill: rgba(255, 255, 255, 0.36);
+  --shadow-strong: rgba(0, 0, 0, 0.72);
+  --shadow-soft: rgba(0, 0, 0, 0.55);
 
   /* Spacing scale from /design/ */
   --gutter-xs: 4px;

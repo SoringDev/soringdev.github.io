@@ -38,6 +38,7 @@ import { Player } from "./player";
 
 type View = "home" | "search" | "detail";
 type NavFilter = "all" | "tv" | "movie" | "mylist";
+type HistoryState = { view: View; playing?: boolean; id?: number; mediaType?: "movie" | "tv" };
 
 const SETTINGS_KEY = "samflix:settings";
 const SETTINGS_VERSION_KEY = "samflix:settings-version";
@@ -82,6 +83,7 @@ const sameTitle = (a: { id: number; mediaType: string }, b: { id: number; mediaT
 export function App() {
   const [settings, setSettings] = createSignal<Settings>(loadSettings());
   const [view, setView] = createSignal<View>("home");
+  const [navStack, setNavStack] = createSignal<View[]>(["home"]);
   const [navFilter, setNavFilter] = createSignal<NavFilter>("all");
   const [profileOpen, setProfileOpen] = createSignal(false);
   const [settingsOpen, setSettingsOpen] = createSignal(false);
@@ -253,9 +255,78 @@ export function App() {
     }, 280);
   };
 
+  const pushRoute = (nextView: View, extra?: { playing?: boolean; item?: UnifiedTitle | null }) => {
+    const targetItem = extra?.item ?? detail();
+    const state: HistoryState = {
+      view: nextView,
+      playing: Boolean(extra?.playing),
+      id: targetItem?.id,
+      mediaType: targetItem?.mediaType,
+    };
+    const hash = extra?.playing
+      ? "#/watch"
+      : nextView === "search"
+        ? "#/search"
+        : nextView === "detail" && targetItem
+          ? `#/detail/${targetItem.mediaType}/${targetItem.id}`
+          : "#/";
+    try {
+      window.history.pushState(state, "", hash);
+    } catch {
+      // Ignore restricted history API
+    }
+    if (!extra?.playing) {
+      setNavStack((prev) => (prev[prev.length - 1] === nextView ? prev : [...prev, nextView].slice(-10)));
+    }
+  };
+
+  const goHome = () => {
+    setActivePlayer(null);
+    setProfileOpen(false);
+    setView("home");
+    pushRoute("home", { item: null });
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
+  const goBack = () => {
+    if (activePlayer()) {
+      setActivePlayer(null);
+      try {
+        if ((window.history.state as HistoryState | null)?.playing) {
+          window.history.back();
+          return;
+        }
+      } catch {
+        // Fallback below
+      }
+      return;
+    }
+    const stack = navStack();
+    if (stack.length > 1) {
+      const nextStack = stack.slice(0, -1);
+      const prevView = nextStack[nextStack.length - 1];
+      setNavStack(nextStack);
+      setView(prevView);
+      try {
+        window.history.back();
+      } catch {
+        // Fallback handled
+      }
+      return;
+    }
+    setView("home");
+  };
+
+  const openPlayer = (stream: Stream) => {
+    setActivePlayer(stream);
+    pushRoute("detail", { playing: true, item: detail() });
+  };
+
   const openSearch = () => {
     setProfileOpen(false);
+    setActivePlayer(null);
     setView("search");
+    pushRoute("search", { item: null });
     runSearch(query(), searchFilter());
   };
 
@@ -279,7 +350,9 @@ export function App() {
 
   const openDetail = async (item: UnifiedTitle, autoWatch = false) => {
     setProfileOpen(false);
+    setActivePlayer(null);
     setView("detail");
+    pushRoute("detail", { item });
     setDetail(item);
     setStreams([]);
     setStreamMessage("");
@@ -329,8 +402,9 @@ export function App() {
       if (item.mediaType === "movie") {
         const data = await api<{ streams: Stream[] }>(settings(), `/api/movies/${item.id}/streams`);
         setStreams(data.streams);
-        if (data.streams.length === 1 && autoplay()) setActivePlayer(data.streams[0]);
+        if (data.streams.length === 1 && autoplay()) openPlayer(data.streams[0]);
         else if (!data.streams.length) setStreamMessage("Nenhum arquivo disponível para este filme no servidor.");
+        else queueMicrotask(() => document.querySelector<HTMLElement>(".streams-list .stream-row")?.focus());
       } else {
         const seasonNum = selectedSeason();
         const epNum = ep?.episodeNumber || 1;
@@ -348,8 +422,9 @@ export function App() {
           }
         }
         setStreams(data.streams);
-        if (data.streams.length === 1 && autoplay()) setActivePlayer(data.streams[0]);
+        if (data.streams.length === 1 && autoplay()) openPlayer(data.streams[0]);
         else if (!data.streams.length) setStreamMessage(`Nenhum arquivo retornado para T${seasonNum}:E${epNum}.`);
+        else queueMicrotask(() => document.querySelector<HTMLElement>(".streams-list .stream-row")?.focus());
       }
     } catch (error) {
       setStreamMessage(error instanceof Error ? error.message : "Não foi possível consultar streams.");
@@ -367,44 +442,96 @@ export function App() {
     if (view() === "search") runSearch(query(), searchFilter());
   };
 
-  // Spatial D-pad / Arrow navigation across .nav-item elements (from /design/)
+  const playEpisodeFromPlayer = async (ep: UnifiedEpisode) => {
+    const item = detail();
+    if (!item) return;
+    setSelectedEpisode(ep);
+    const epLabel = `T${selectedSeason()}:E${ep.episodeNumber}`;
+    recordWatch(item, epLabel, 0.1);
+    if (!settings().apiBase || !settings().apiKey) return;
+    try {
+      const data = await api<{ streams: Stream[] }>(
+        settings(),
+        `/api/series/${item.id}/streams/${selectedSeason()}/${ep.episodeNumber}`,
+      );
+      if (data.streams.length) {
+        setStreams(data.streams);
+        setActivePlayer(data.streams[0]);
+      } else {
+        setActivePlayer(null);
+        setStreamMessage(`Nenhum arquivo retornado para ${epLabel}.`);
+      }
+    } catch (error) {
+      setActivePlayer(null);
+      setStreamMessage(error instanceof Error ? error.message : "Erro ao carregar próximo episódio.");
+    }
+  };
+
+  // Spatial D-pad / Arrow navigation across .nav-item elements (TV-first)
   onMount(() => {
+    try {
+      window.history.replaceState({ view: "home" } satisfies HistoryState, "", "#/");
+    } catch {
+      // Ignore
+    }
     refreshHome();
 
+    const onPopState = (e: PopStateEvent) => {
+      const st = (e.state as HistoryState | null) || { view: "home" };
+      if (!st.playing && activePlayer()) {
+        setActivePlayer(null);
+        return;
+      }
+      setView(st.view || "home");
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (settingsOpen() || activePlayer()) {
+      if (settingsOpen()) {
         if (e.key === "Escape") {
           setSettingsOpen(false);
-          setActivePlayer(null);
+          return;
         }
+      } else if (!activePlayer() && e.key === "Escape" && view() !== "home") {
+        e.preventDefault();
+        goBack();
         return;
       }
-      if (e.key === "Escape" && view() !== "home") {
-        setView("home");
-        return;
+
+      const activeEl = document.activeElement as HTMLElement | null;
+      const isTextInput =
+        activeEl?.tagName === "INPUT" &&
+        !["checkbox", "range", "button", "submit"].includes((activeEl as HTMLInputElement).type);
+
+      if (isTextInput) {
+        // Left/Right inside search box moves cursor; Down moves out to TV grid/chips
+        if (e.key !== "ArrowDown") return;
       }
-      const activeTag = document.activeElement?.tagName;
-      if (activeTag === "INPUT" || activeTag === "TEXTAREA") return;
+      if (activeEl?.tagName === "TEXTAREA") return;
       if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) return;
 
-      const items = Array.from(document.querySelectorAll<HTMLElement>(".nav-item")).filter(
+      const scopeRoot: ParentNode = settingsOpen()
+        ? document.querySelector(".modal-card") || document
+        : activePlayer()
+          ? document.querySelector(".cinema-player") || document
+          : document;
+
+      const items = Array.from(scopeRoot.querySelectorAll<HTMLElement>(".nav-item")).filter(
         (el) => !el.hidden && el.offsetParent !== null,
       );
       if (!items.length) return;
-      const current = document.activeElement as HTMLElement | null;
-      if (!current || !items.includes(current)) {
+      if (!activeEl || !items.includes(activeEl)) {
         e.preventDefault();
         items[0].focus();
         return;
       }
       e.preventDefault();
-      const cur = current.getBoundingClientRect();
+      const cur = activeEl.getBoundingClientRect();
       const cx = cur.left + cur.width / 2;
       const cy = cur.top + cur.height / 2;
       let best: HTMLElement | null = null;
       let bestScore = Infinity;
       for (const el of items) {
-        if (el === current) continue;
+        if (el === activeEl) continue;
         const r = el.getBoundingClientRect();
         const dx = r.left + r.width / 2 - cx;
         const dy = r.top + r.height / 2 - cy;
@@ -432,9 +559,11 @@ export function App() {
       if (profileOpen()) setProfileOpen(false);
     };
 
+    window.addEventListener("popstate", onPopState);
     window.addEventListener("keydown", onKeyDown);
     document.addEventListener("click", onClickOutside);
     onCleanup(() => {
+      window.removeEventListener("popstate", onPopState);
       window.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("click", onClickOutside);
       window.clearTimeout(searchTimer);
@@ -601,9 +730,9 @@ export function App() {
                 <div class="hero-info">
                   <div class="hero-badge">
                     <img src="/icon.svg" alt="" />
-                    <span>{hero().mediaType === "tv" ? "SÉRIE EM DESTAQUE" : "FILME EM DESTAQUE"}</span>
+                    <span>{hero().mediaType === "tv" ? "Série em destaque" : "Filme em destaque"}</span>
                     <Show when={hero().imdbRating}>
-                      <span style={{ color: "var(--dark-on-surface)" }}>· ★ {hero().imdbRating}</span>
+                      <span class="hero-badge__rating">★ {hero().imdbRating}</span>
                     </Show>
                   </div>
 
@@ -778,7 +907,7 @@ export function App() {
               <button
                 type="button"
                 class="btn btn--secondary btn--sm nav-item focusable"
-                onClick={() => setView("home")}
+                onClick={goBack}
               >
                 <ArrowBackIcon size={18} />
                 <span>VOLTAR</span>
@@ -786,7 +915,7 @@ export function App() {
               <button
                 type="button"
                 class="brand-btn nav-item focusable"
-                onClick={() => setView("home")}
+                onClick={goHome}
                 aria-label="SAMFLIX"
               >
                 <img src="/logo.svg" alt="SAMFLIX" class="brand-logo brand-logo--lg" />
@@ -817,6 +946,7 @@ export function App() {
             </span>
             <input
               type="search"
+              class="nav-item"
               value={query()}
               aria-label="Digite o que quer assistir"
               placeholder="Digite o que quer assistir..."
@@ -950,7 +1080,7 @@ export function App() {
                 <button
                   type="button"
                   class="brand-btn nav-item focusable"
-                  onClick={() => setView("home")}
+                  onClick={goHome}
                   aria-label="Voltar ao início"
                 >
                   <img src="/logo.svg" alt="SAMFLIX" class="brand-logo brand-logo--lg" />
@@ -1042,7 +1172,7 @@ export function App() {
                     <button
                       type="button"
                       class="btn btn--secondary btn--wide nav-item focusable"
-                      onClick={() => setView("home")}
+                      onClick={goBack}
                     >
                       <ChevronLeftIcon size={18} />
                       <span>VOLTAR</span>
@@ -1062,11 +1192,14 @@ export function App() {
 
               <Show when={streams().length > 0}>
                 <div class="streams-panel">
-                  <h3>Arquivos disponíveis</h3>
+                  <div class="streams-panel__head">
+                    <h3>Fontes disponíveis ({streams().length})</h3>
+                    <span class="streams-panel__hint">Use as setas e Enter para escolher</span>
+                  </div>
                   <div class="streams-list">
                     <For each={streams()}>
                       {(stream) => (
-                        <button type="button" class="stream-row focusable" onClick={() => setActivePlayer(stream)}>
+                        <button type="button" class="stream-row nav-item focusable" onClick={() => openPlayer(stream)}>
                           <strong>{stream.quality || "Original"}</strong>
                           <span>{stream.file_name}</span>
                           <small>
@@ -1169,9 +1302,36 @@ export function App() {
       {/* Player Modal */}
       <Show when={activePlayer()}>
         {(stream) => (
-          <div class="player-modal">
-            <Player settings={settings()} stream={stream()} onClose={() => setActivePlayer(null)} />
-          </div>
+          <Show when={detail()}>
+            {(item) => {
+              const ep = selectedEpisode();
+              const subtitle =
+                item().mediaType === "tv" && ep
+                  ? `T${selectedSeason()}:E${ep.episodeNumber} · ${ep.name}`
+                  : item().yearLabel || stream().quality || "Original";
+              return (
+                <Player
+                  settings={settings()}
+                  stream={stream()}
+                  streams={streams()}
+                  title={item().title}
+                  subtitle={subtitle}
+                  posterUrl={ep?.thumbnailUrl || item().backdropUrl || item().posterUrl}
+                  episodes={item().mediaType === "tv" ? seasonEpisodes() : []}
+                  currentEpisodeNumber={ep?.episodeNumber}
+                  seasonNumber={selectedSeason()}
+                  onSelectStream={(nextStream) => setActivePlayer(nextStream)}
+                  onSelectEpisode={playEpisodeFromPlayer}
+                  onProgress={(ratio) => {
+                    const epLabel = item().mediaType === "tv" && ep ? `T${selectedSeason()}:E${ep.episodeNumber}` : undefined;
+                    recordWatch(item(), epLabel, ratio);
+                  }}
+                  onClose={goBack}
+                  onGoHome={goHome}
+                />
+              );
+            }}
+          </Show>
         )}
       </Show>
 
@@ -1237,7 +1397,7 @@ function PosterCard(props: {
       </Show>
       <Show when={props.showProgress && progressPct() > 0}>
         <div class="poster-card__progress">
-          <div style={{ width: `${progressPct()}%` }} />
+          <div style={{ transform: `scaleX(${progressPct() / 100})` }} />
         </div>
       </Show>
     </button>
@@ -1256,7 +1416,7 @@ function SettingsModal(props: { value: Settings; onSave: (value: Settings) => vo
       <div class="modal-card" role="dialog" aria-label="Configurações" onClick={(e) => e.stopPropagation()}>
         <div class="modal-head">
           <h2>Configurações e APIs</h2>
-          <button type="button" class="icon-btn focusable" aria-label="Fechar" onClick={props.onClose}>
+          <button type="button" class="icon-btn nav-item focusable" aria-label="Fechar" onClick={props.onClose}>
             <CloseIcon size={20} />
           </button>
         </div>
@@ -1333,13 +1493,13 @@ function SettingsModal(props: { value: Settings; onSave: (value: Settings) => vo
           </label>
 
           <Show when={notice()}>
-            <p class="modal-note" style={{ color: "var(--dark-on-surface)" }}>{notice()}</p>
+            <p class="modal-note modal-note--bright">{notice()}</p>
           </Show>
 
           <div class="settings-actions">
             <button
               type="button"
-              class="btn btn--secondary btn--sm focusable"
+              class="btn btn--secondary btn--sm nav-item focusable"
               onClick={() => {
                 const removed = clearCatalogCache();
                 setCacheCount(0);
@@ -1348,7 +1508,7 @@ function SettingsModal(props: { value: Settings; onSave: (value: Settings) => vo
             >
               Limpar cache
             </button>
-            <button type="submit" class="btn btn--red focusable">
+            <button type="submit" class="btn btn--red nav-item focusable">
               Salvar e atualizar
             </button>
           </div>
