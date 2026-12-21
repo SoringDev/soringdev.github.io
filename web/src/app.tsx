@@ -42,7 +42,7 @@ type HistoryState = { view: View; playing?: boolean; id?: number; mediaType?: "m
 
 const SETTINGS_KEY = "samflix:settings";
 const SETTINGS_VERSION_KEY = "samflix:settings-version";
-const SETTINGS_VERSION = import.meta.env.VITE_API_BASE || "samflix-v1";
+const SETTINGS_VERSION = `samflix-v2:${import.meta.env.VITE_API_BASE || "default"}`;
 const WATCH_KEY = "samflix:continue";
 const LIST_KEY = "samflix:mylist";
 
@@ -65,8 +65,12 @@ function readStorage<T>(key: string, fallback: T): T {
 }
 
 function loadSettings(): Settings {
+  // Reset saved settings when the build defaults change so stale keys/URLs
+  // in localStorage never override the connected build defaults.
   if (localStorage.getItem(SETTINGS_VERSION_KEY) !== SETTINGS_VERSION) {
+    localStorage.removeItem(SETTINGS_KEY);
     localStorage.setItem(SETTINGS_VERSION_KEY, SETTINGS_VERSION);
+    return { ...DEFAULT_SETTINGS };
   }
   const saved = readStorage<Partial<Settings>>(SETTINGS_KEY, {});
   const merged: Settings = { ...DEFAULT_SETTINGS };
